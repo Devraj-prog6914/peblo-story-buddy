@@ -190,9 +190,6 @@ class _QuizScreenState extends ConsumerState<QuizScreen> {
                     Widget optionWidget = GestureDetector(
                       onTapDown: (_) => HapticFeedback.lightImpact(),
                       onTap: () {
-                        if (!quizState.hasAnswered) {
-                          _audioPlayer.play(UrlSource('https://www.myinstants.com/media/sounds/pop.mp3'));
-                        }
                         notifier.submitAnswer(option);
                       },
                       child: TweenAnimationBuilder(
