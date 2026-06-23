@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:cached_network_image/cached_network_image.dart';
 import '../../../models/story.dart';
 import '../providers/story_provider.dart';
 import '../widgets/karaoke_text.dart';
@@ -17,7 +18,6 @@ class StoryPlayerScreen extends ConsumerStatefulWidget {
 }
 
 class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
-  final AudioPlayer _sfxPlayer = AudioPlayer();
   int _lastFrameIndex = 0;
 
   @override
@@ -30,12 +30,7 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
 
   @override
   void dispose() {
-    _sfxPlayer.dispose();
     super.dispose();
-  }
-
-  void _playPageTurnSound() {
-    _sfxPlayer.play(UrlSource('https://www.myinstants.com/media/sounds/pop.mp3'));
   }
 
   @override
@@ -52,11 +47,6 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
             builder: (context) => QuizTransitionScreen(story: widget.story),
           ),
         );
-      }
-      
-      // Play sound when frame changes
-      if (previous != null && previous.currentFrameIndex != next.currentFrameIndex) {
-        _playPageTurnSound();
       }
     });
 
@@ -114,20 +104,41 @@ class _StoryPlayerScreenState extends ConsumerState<StoryPlayerScreen> {
                   ),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(32),
-                    child: Image.asset(
-                      currentFrame.image,
-                      key: ValueKey(currentFrame.image),
-                      width: double.infinity,
-                      height: double.infinity,
-                      fit: BoxFit.cover,
+                    child: Builder(
+                      key: ValueKey("img_${currentFrame.image}"),
+                      builder: (context) {
+                        final isNetwork = currentFrame.image.startsWith('http');
+                        return isNetwork
+                            ? CachedNetworkImage(
+                                imageUrl: currentFrame.image,
+                                width: double.infinity,
+                                height: double.infinity,
+                                fit: BoxFit.cover,
+                                placeholder: (context, url) => const Center(child: CircularProgressIndicator(color: Color(0xFF6C63FF))),
+                                errorWidget: (context, url, error) => Image.asset(
+                                  widget.story.frames.isNotEmpty ? widget.story.frames[0].image : currentFrame.image,
+                                  width: double.infinity,
+                                  height: double.infinity,
+                                  fit: BoxFit.cover,
+                                ),
+                              )
+                            : Image.asset(
+                                currentFrame.image,
+                                width: double.infinity,
+                                height: double.infinity,
+                                fit: BoxFit.cover,
+                                errorBuilder: (context, error, stackTrace) => const Center(child: Icon(Icons.image_not_supported_rounded, size: 50, color: Colors.grey)),
+                              );
+                      },
                     )
-                    .animate(key: ValueKey("img_${currentFrame.image}"))
+                    .animate(key: ValueKey("anim_${currentFrame.image}"))
                     .fadeIn(duration: 500.ms)
                     .scaleXY(begin: 1.0, end: 1.15, duration: 15.seconds, curve: Curves.easeInOutSine)
                     .slide(begin: Offset.zero, end: const Offset(0.02, 0.02), duration: 15.seconds, curve: Curves.easeInOutSine),
                   ),
                 ),
               ),
+
             ),
             
             // Text and Karaoke Area

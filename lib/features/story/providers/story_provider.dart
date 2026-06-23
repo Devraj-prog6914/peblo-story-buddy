@@ -53,8 +53,9 @@ class StoryPlayerNotifier extends Notifier<StoryPlayerState> {
   final TtsService _ttsService = TtsService();
   StoryModel? _story;
 
-  List<int> _frameStartOffsets = [];
-  String _fullText = "";
+  // Cache for frame TTS responses to ensure seamless transitions
+  late List<TtsResponse?> _frameTtsCache;
+  bool _isDisposed = false;
 
   Timer? _simulatedTimer;
   double _simulatedTime = 0.0;
@@ -69,11 +70,12 @@ class StoryPlayerNotifier extends Notifier<StoryPlayerState> {
     
     _audioPlayer.onPlayerComplete.listen((_) {
       if (state.currentTts != null && !state.currentTts!.isSimulated) {
-        state = state.copyWith(status: PlayerStatus.finished);
+        _playNextFrame();
       }
     });
 
     ref.onDispose(() {
+      _isDisposed = true;
       _audioPlayer.dispose();
       _simulatedTimer?.cancel();
       _ttsService.stopSimulatedAudio();
@@ -84,37 +86,55 @@ class StoryPlayerNotifier extends Notifier<StoryPlayerState> {
 
   void initStory(StoryModel story) {
     _story = story;
-    state = StoryPlayerState();
+    _frameTtsCache = List.filled(story.frames.length, null);
+    _isDisposed = false;
+    
     _simulatedTimer?.cancel();
     _ttsService.stopSimulatedAudio();
     
-    _fullText = "";
-    _frameStartOffsets = [];
-    for (var frame in story.frames) {
-      _frameStartOffsets.add(_fullText.length);
-      _fullText += frame.text + " ";
-    }
-    
-    _loadFullStoryAudio();
+    _playFrame(0);
   }
 
-  Future<void> _loadFullStoryAudio() async {
-    if (_story == null) return;
+  Future<void> _playFrame(int frameIndex) async {
+    if (_story == null || _isDisposed) return;
     
-    state = state.copyWith(status: PlayerStatus.loading, currentFrameIndex: 0);
-    
-    final ttsResponse = await _ttsService.fetchAudioWithTimestamps(_fullText, _story!.language);
-    
+    if (frameIndex >= _story!.frames.length) {
+      state = state.copyWith(status: PlayerStatus.finished);
+      return;
+    }
+
+    final frame = _story!.frames[frameIndex];
+    state = state.copyWith(
+      status: _frameTtsCache[frameIndex] == null ? PlayerStatus.loading : PlayerStatus.playing,
+      currentFrameIndex: frameIndex,
+      highlightedWord: null,
+      wordStartIndex: null,
+      wordEndIndex: null,
+    );
+
+    // Fetch TTS if not cached
+    TtsResponse? ttsResponse = _frameTtsCache[frameIndex];
+    if (ttsResponse == null) {
+      ttsResponse = await _ttsService.fetchAudioWithTimestamps(frame.text, _story!.language);
+      if (_isDisposed) return;
+      _frameTtsCache[frameIndex] = ttsResponse;
+    }
+
     if (ttsResponse != null) {
       state = state.copyWith(status: PlayerStatus.playing, currentTts: ttsResponse);
       
-      // JIT Prefetch the very first dynamic frame
-      if (_story!.frames.length > 1 && _story!.frames[1].image.startsWith('http')) {
-         DefaultCacheManager().downloadFile(_story!.frames[1].image).catchError((_) => null);
+      // JIT Prefetch the next frame's image to ensure smooth visual transitions
+      if (frameIndex + 1 < _story!.frames.length) {
+        final nextImgUrl = _story!.frames[frameIndex + 1].image;
+        if (nextImgUrl.startsWith('http')) {
+           DefaultCacheManager().downloadFile(nextImgUrl).catchError((_) => null);
+        }
+        // Background prefetch the next audio frame so it's ready instantly!
+        _prefetchAudio(frameIndex + 1);
       }
       
       if (ttsResponse.isSimulated) {
-        _startSimulatedPlayback();
+        _startSimulatedPlayback(frame.text);
       } else {
         await _audioPlayer.play(BytesSource(Uint8List.fromList(ttsResponse.audioBytes!)));
       }
@@ -123,11 +143,28 @@ class StoryPlayerNotifier extends Notifier<StoryPlayerState> {
     }
   }
 
-  void _startSimulatedPlayback() {
-    _simulatedTime = 0.0;
-    _ttsService.playSimulatedAudio(_fullText, _story!.language);
+  Future<void> _prefetchAudio(int frameIndex) async {
+    if (_story == null || frameIndex >= _story!.frames.length) return;
+    if (_frameTtsCache[frameIndex] != null) return; // Already cached
     
-    final totalDuration = state.currentTts!.alignments.last.endTime;
+    final frame = _story!.frames[frameIndex];
+    final response = await _ttsService.fetchAudioWithTimestamps(frame.text, _story!.language);
+    if (!_isDisposed) {
+      _frameTtsCache[frameIndex] = response;
+    }
+  }
+
+  void _playNextFrame() {
+    _playFrame(state.currentFrameIndex + 1);
+  }
+
+  void _startSimulatedPlayback(String text) {
+    _simulatedTime = 0.0;
+    _ttsService.playSimulatedAudio(text, _story!.language);
+    
+    final totalDuration = state.currentTts!.alignments.isNotEmpty 
+        ? state.currentTts!.alignments.last.endTime 
+        : 2.0;
     
     _simulatedTimer?.cancel();
     _simulatedTimer = Timer.periodic(const Duration(milliseconds: 100), (timer) {
@@ -136,9 +173,9 @@ class StoryPlayerNotifier extends Notifier<StoryPlayerState> {
       _simulatedTime += 0.1;
       _updateKaraokeHighlight(_simulatedTime);
       
-      if (_simulatedTime >= totalDuration + 1.0) {
+      if (_simulatedTime >= totalDuration + 0.5) {
         timer.cancel();
-        state = state.copyWith(status: PlayerStatus.finished);
+        _playNextFrame();
       }
     });
   }
@@ -149,33 +186,11 @@ class StoryPlayerNotifier extends Notifier<StoryPlayerState> {
     for (var alignment in state.currentTts!.alignments) {
       if (currentTimeSeconds >= alignment.startTime && currentTimeSeconds <= alignment.endTime) {
         
-        int activeFrame = 0;
-        for (int i = 0; i < _frameStartOffsets.length; i++) {
-          if (alignment.startIndex >= _frameStartOffsets[i]) {
-            activeFrame = i;
-          } else {
-            break;
-          }
-        }
-        
-        int relativeStart = alignment.startIndex - _frameStartOffsets[activeFrame];
-        int relativeEnd = alignment.endIndex - _frameStartOffsets[activeFrame];
-        
-        if (state.highlightedWord != alignment.word || state.currentFrameIndex != activeFrame) {
-          
-          // JIT Prefetch the next frame when frame changes
-          if (state.currentFrameIndex != activeFrame && activeFrame + 1 < _story!.frames.length) {
-            final nextImgUrl = _story!.frames[activeFrame + 1].image;
-            if (nextImgUrl.startsWith('http')) {
-              DefaultCacheManager().downloadFile(nextImgUrl).catchError((_) => null);
-            }
-          }
-          
+        if (state.highlightedWord != alignment.word) {
           state = state.copyWith(
-            currentFrameIndex: activeFrame,
             highlightedWord: alignment.word,
-            wordStartIndex: relativeStart,
-            wordEndIndex: relativeEnd,
+            wordStartIndex: alignment.startIndex,
+            wordEndIndex: alignment.endIndex,
           );
         }
         return;
@@ -198,10 +213,8 @@ class StoryPlayerNotifier extends Notifier<StoryPlayerState> {
 
   Future<void> resume() async {
     if (state.currentTts?.isSimulated == true) {
-      // flutter_tts doesn't support easy resume from text offset, so we just replay for simplicity
-      // or we can let the timer continue but speech is out of sync.
-      // A full replay is safer for kids app
-      _startSimulatedPlayback();
+      // Replay the current frame for simplicity in simulation
+      _startSimulatedPlayback(_story!.frames[state.currentFrameIndex].text);
     } else {
       await _audioPlayer.resume();
     }
@@ -209,15 +222,9 @@ class StoryPlayerNotifier extends Notifier<StoryPlayerState> {
   }
 
   Future<void> replayStory() async {
-    if (state.currentTts?.isSimulated == true) {
-      _simulatedTimer?.cancel();
-      _ttsService.stopSimulatedAudio();
-      state = state.copyWith(status: PlayerStatus.playing, currentFrameIndex: 0);
-      _startSimulatedPlayback();
-    } else {
-      await _audioPlayer.seek(Duration.zero);
-      await _audioPlayer.resume();
-      state = state.copyWith(status: PlayerStatus.playing, currentFrameIndex: 0);
-    }
+    _simulatedTimer?.cancel();
+    _ttsService.stopSimulatedAudio();
+    _audioPlayer.stop();
+    _playFrame(0);
   }
 }
